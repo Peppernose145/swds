@@ -1,6 +1,8 @@
 # Steam Workshop Downloader Script (SWDS)
 SWDS is a Bash script that uses SteamCMD to download Workshop items from a list automatically, and uses Zenity to provide GUI prompts when launched without arguments.
 
+As of version 2.6.0 (12/21/2026), this project is AI-assisted, using Gemini (via Antigravity). Might get other AIs involved if needed.
+
 # Requirements
 * Bash (4.0+)
 * SteamCMD
