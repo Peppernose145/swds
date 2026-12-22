@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check with bash -n
+        run: bash -n steam-ws-download
+
+      - name: ShellCheck (errors)
+        run: shellcheck -s bash -S error steam-ws-download
+
+      - name: ShellCheck (warnings, advisory)
+        run: shellcheck -s bash -S warning steam-ws-download || true

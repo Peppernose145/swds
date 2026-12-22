@@ -1,21 +1,23 @@
- #!/usr/bin/bash
+#!/usr/bin/env bash
 VERSION=2.5.9
 DEBUG=0
+EXTENSION_LOADED=false
 function debug() {
     if [[ $DEBUG == "1" ]]; then
         echo >&2 "DEBUG: $*"
     fi 
 }
+function run_extension_hook() {
+    local hook="$1"
+    shift
+    if [[ "$EXTENSION_LOADED" == "true" ]] && declare -F "$hook" >/dev/null; then
+        "$hook" "$@"
+    fi
+}
 SWDS_CACHEDIR="$HOME/.cache/steam-ws-download"
 SWDS_CONFDIR="$HOME/.local/share/steam-ws-download"
-# Create cache folder if necessary
-if [[ -d "$SWDS_CACHEDIR" ]]; then
-    :
-else
-    mkdir "$SWDS_CACHEDIR"
-    mkdir "$SWDS_CACHEDIR/gamename"
-    mkdir "$SWDS_CACHEDIR/wsitemname"
-fi
+# Create cache directories if necessary
+mkdir -p "$SWDS_CACHEDIR/gamename" "$SWDS_CACHEDIR/wsitemname"
 # Scan for dependencies
 #  steamcmd
 which >/dev/null steamcmd
@@ -34,44 +36,54 @@ fi
 
 # getgamename - Function that extracts the name of a game from the Steam Store page or from cache given an AppID
 function getgamename() {
-    if [[ -e $SWDS_CACHEDIR/gamename/$1 ]]; then
-        echo -n "$(< $SWDS_CACHEDIR/gamename/$1)"
-        debug "Found cache file: $SWDS_CACHEDIR/gamename/$1"
+    local appid="$1"
+    if [[ ! "$appid" =~ ^[0-9]+$ ]]; then
+        debug "getgamename: Invalid AppID '$appid'"
+        return 2
+    fi
+    if [[ -e "$SWDS_CACHEDIR/gamename/$appid" ]]; then
+        printf '%s' "$(< "$SWDS_CACHEDIR/gamename/$appid")"
+        debug "Found cache file: $SWDS_CACHEDIR/gamename/$appid"
     else
         debug "Fetching store page"
-        local appid=$1
         local pattern='(?<=data-appname="&quot;).*(?=&quot;")'
-        local html=$(curl 2>/dev/null -f "https://store.steampowered.com/app/$appid" | grep -oP "$pattern")
-        local EC=$?
-        if [[ $EC -gt 0 ]]; then
+        local html EC
+        html=$(curl 2>/dev/null -f "https://store.steampowered.com/app/$appid" | grep -oP "$pattern")
+        EC=$?
+        if [[ $EC -ne 0 || -z "$html" ]]; then
             debug "getgamename: AppID input was $appid, and grep exited with code $EC"
             return 404
         else
-            echo -n "$html" 
-            echo -n "$html" > $SWDS_CACHEDIR/gamename/$appid
+            printf '%s' "$html"
+            printf '%s' "$html" > "$SWDS_CACHEDIR/gamename/$appid"
         fi
     fi
-    return
+    return 0
 }
 
 # getworkshopname - Function that extracts the name of a Workshop item from the Steam Workshop page or from cache given a Workshop ID
 function getworkshopname() {
-    if [[ -e "$SWDS_CACHEDIR/wsitemname/$1" ]]; then
-        echo -n $(< "$SWDS_CACHEDIR/wsitemname/$1")
+    local wsid="$1"
+    if [[ ! "$wsid" =~ ^[0-9]+$ ]]; then
+        debug "getworkshopname: Invalid Workshop ID '$wsid'"
+        return 2
+    fi
+    if [[ -e "$SWDS_CACHEDIR/wsitemname/$wsid" ]]; then
+        printf '%s' "$(< "$SWDS_CACHEDIR/wsitemname/$wsid")"
     else
-        local wsid=$1
         local pattern='(?<=\<div class="workshopItemTitle"\>).*(?=\<\/div\>)'
-        local html=$(curl 2>/dev/null -f "https://steamcommunity.com/sharedfiles/filedetails/?id=$wsid" | grep -oP "$pattern")
-        local EC=$?
-        if [[ $EC -gt 0 ]]; then
+        local html EC
+        html=$(curl 2>/dev/null -f "https://steamcommunity.com/sharedfiles/filedetails/?id=$wsid" | grep -oP "$pattern")
+        EC=$?
+        if [[ $EC -ne 0 || -z "$html" ]]; then
             debug "getworkshopname: Workshop ID input was $wsid, and grep exited with code $EC"
             return 404
         else
-            echo -n "$html"
-            echo -n "$html" > $SWDS_CACHEDIR/wsitemname/$wsid
+            printf '%s' "$html"
+            printf '%s' "$html" > "$SWDS_CACHEDIR/wsitemname/$wsid"
         fi
     fi
-    return
+    return 0
 }
 
 # Scan command-line arguments
@@ -101,39 +113,53 @@ Usage: steam-ws-download [Options]
 EOF
 }
 args_count=0
+ANON=0
+SUSER=""
+PASS=""
 #echo >&2 "$# Args"
-for a in $@; do
+while [[ $# -gt 0 ]]; do
     args_count=$((args_count+1))
     #echo >&2 "Processing arg: $1"
-    case $1 in
+    case "$1" in
         -d|--dry-run) DRY=true; debug "Dry run enabled";;
         -n|--no-extensions) C_NOEX=true; debug "Extensions disabled" ;;
         -o|--no-updates) C_NOUP=true; debug "Extension updates disabled" ;;
         -v|--debug) DEBUG=1; debug "Debug output enabled" ;;
         --clear-cache)
-            rm -rf $SWDS_CACHEDIR && echo "Cleared cache"
+            rm -rf "$SWDS_CACHEDIR" && echo "Cleared cache"
             exit
         ;;
         -h|--help) prthelp; exit ;;
-        -a|--anon|--anonymous) C_USER=true; LOGINENTRY="anonymous"; debug "Anonymous user selected" ;;
+        -a|--anon|--anonymous) C_USER=true; ANON=1; SUSER="anonymous"; PASS=""; debug "Anonymous user selected" ;;
         -u|--user)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_UCMD=true
             C_USER=true
-            LOGINUENTRY="$2"
-            LOGINENTRY="$LOGINUENTRY"
-            [[ $# -gt 0 ]] && shift
-            debug "User selected: $LOGINENTRY"
+            SUSER="$2"
+            if [[ "${SUSER,,}" == "anon" || "${SUSER,,}" == "anonymous" ]]; then
+                ANON=1
+            else
+                ANON=0
+            fi
+            shift
+            debug "User selected: $SUSER"
         ;;
         -p|--password)
             C_UCMD=true
-            if [[ C_USER == "true" ]]; then
-                if [[ $LOGINENTRY =~ "anon" ]]; then
+            if [[ "$C_USER" == "true" ]]; then
+                if [[ "$ANON" -eq 1 ]]; then
                     echo >&2 "Can't use --password with anonymous login"
+                    exit 2
+                elif [[ $# -lt 2 ]]; then
+                    echo >&2 "Missing argument for $1"
                     exit 2
                 else
                     C_PASS=true
-                    LOGINENTRY="$LOGINUENTRY|$2"
-                    [[ $# -gt 0 ]] && shift
+                    PASS="$2"
+                    shift
                 fi
             else
                 echo >&2 "Please enter --user <name> BEFORE --password"
@@ -141,30 +167,43 @@ for a in $@; do
             fi
         ;;
         -g|--game)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_GAME=true
             GIDENTRYRAW="$2"
-            [[ $# -gt 0 ]] && shift
+            shift
             debug "AppID entered: $GIDENTRYRAW" 
         ;;
         -w|--workshop-items|--wsitems)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_WSITEMS=true
             WSENTRYRAW="$2"
-            [[ $# -gt 0 ]] && shift
+            shift
             debug "Workshop items entered: $WSENTRYRAW"
         ;;
-        -f|--file) 
-            C_WSITEMS=true; 
-            if [[ -e "$2" ]]; then 
-                WSENTRYRAW="$(cat "$2")" #" <-- this is because GEdit does not factor quotes in subshells correctly in syntax highlighting
+        -f|--file)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
+            C_WSITEMS=true
+            if [[ -f "$2" ]]; then
+                WSENTRYRAW="$(cat -- "$2")" #" <-- this is because GEdit does not factor quotes in subshells correctly in syntax highlighting
             else
                 echo >&2 "$2: No such file, or is a directory"
+                exit 2
             fi
+            shift
         ;;
         -*) echo >&2 "Unknown option: $1"; prthelp; exit 2 ;;
         *) debug "Discarded non-option arg '$1'";;
     esac
-    [[ $# -gt 0 ]] && shift || debug >&2 "No more arguments to shift"
-    [[ $# -eq 0 ]] && break
+    shift
     #echo >&2 "Current option is now $1"
 done
 
@@ -172,7 +211,7 @@ echo "Steam Workshop Downloader Script v$VERSION"
 #DEBUG=1 # now controlled by the --debug option
 
 # Set values
-if [[ $C_USER == "true" ]]; then
+if [[ "$C_USER" == "true" ]]; then
     debug "Using command-line arg for user"
 else
     LOGINENTRY=$(zenity --forms --text="Steam login required to use SteamCMD\nEnter \"anon\" for anonymous login\nLeave password blank to use cached account" --add-entry="Username" --add-password="Password")
@@ -181,26 +220,22 @@ else
         echo "User cancelled"
         exit 1
     fi
+    # Split on the first '|' only so passwords containing '|', spaces, or globs stay intact
+    if [[ "$LOGINENTRY" == *"|"* ]]; then
+        SUSER="${LOGINENTRY%%|*}"
+        PASS="${LOGINENTRY#*|}"
+    else
+        SUSER="$LOGINENTRY"
+        PASS=""
+    fi
 fi
-vrx='anon|anonymous'
-grep -qiP "$vrx" <<EOF
-$LOGINENTRY
-EOF
-MATCH=$?
-if [[ $MATCH -eq 0 ]]; then
+if [[ "${SUSER,,}" == "anon" || "${SUSER,,}" == "anonymous" ]]; then
     ANON=1
     debug "Anonymous"
 else
     ANON=0
     debug "Not anonymous"
 fi
-OLDIFS="$IFS"
-IFS="|"
-# Steam Login
-CRD=( ${LOGINENTRY[@]} )
-IFS=$OLDIFS
-SUSER=${CRD[0]}
-PASS=${CRD[1]}
 # Game ID
 GIDPROMPT="Enter game AppID"
 if [[ -d "$SWDS_CONFDIR" ]]; then
@@ -209,7 +244,7 @@ if [[ -d "$SWDS_CONFDIR" ]]; then
         GIDPROMPT="Enter game AppID (Last: $GAMEID)"
     fi
 else
-    mkdir "$SWDS_CONFDIR"
+    mkdir -p "$SWDS_CONFDIR"
 fi
 while true; do
     if [[ $C_GAME == "true" ]]; then
@@ -236,6 +271,10 @@ while true; do
     fi
 done
 GAME=$GIDENTRY
+SWDS_GAME="$GAME"
+SWDS_OUTPUT_ROOT="$HOME/Downloads/SteamWorkshop"
+SWDS_DL_RT="$SWDS_OUTPUT_ROOT/Appid-$GAME"
+export SWDS_GAME SWDS_OUTPUT_ROOT SWDS_DL_RT
 
 # Scan for any extensions for this AppID
 debug "C_NOUP = $C_NOUP"
@@ -246,7 +285,7 @@ else
         debug "Skipped updating extension"
     else
         if ! [[ -d "$SWDS_CONFDIR/extensions" ]]; then
-            mkdir "$SWDS_CONFDIR/extensions"
+            mkdir -p "$SWDS_CONFDIR/extensions"
             debug "Created extensions directory"
         fi
         curl 2>/dev/null -fo "$SWDS_CONFDIR/extensions/game-$GAME.sh" "https://raw.githubusercontent.com/Peppernose145/swds-extensions/main/extensions/game-$GAME.sh"
@@ -266,9 +305,12 @@ else
             if [[ $EC -gt 0 ]]; then
                 echo >&2 "Failed to source extension!! Entering fallback mode!"
                 C_NOEX=true
+                EXTENSION_LOADED=false
+            else
+                EXTENSION_LOADED=true
             fi
         else
-            debug "No extension for $GAME was found in $SWDW_CONFDIR/extensions"
+            debug "No extension for $GAME was found in $SWDS_CONFDIR/extensions"
         fi
     fi
 fi
@@ -315,55 +357,70 @@ EOF
     fi
 done
 
-rm "$SWDS_CONFDIR/last_wsitems"
-if [[ $PASS != "" ]]; then
+rm -f "$SWDS_CONFDIR/last_wsitems"
+if [[ -n "$PASS" ]]; then
     if [[ $C_UCMD == "true" ]]; then
-        read -p "Enter Steam Guard code (If none, leave blank): " GCODE
+        read -r -p "Enter Steam Guard code (If none, leave blank): " GCODE
     else
         GCODE=$(zenity --title "Enter Steam Guard code\nIf none, leave blank" --entry)
     fi
 fi
-echo "force_install_dir $HOME/Downloads/SteamWorkshop/Appid-$GAME" > /tmp/steam-ws-download.scmd
-echo "Setting up downloads for $(getgamename $GAME) (AppID $GAME)"
+SCMD_FILE=$(mktemp "${TMPDIR:-/tmp}/steam-ws-download.XXXXXX.scmd")
+EC=$?
+if [[ $EC -ne 0 || -z "$SCMD_FILE" ]]; then
+    echo >&2 "Failed to create temporary SteamCMD script file"
+    exit 1
+fi
+trap 'rm -f "$SCMD_FILE"' EXIT
+printf 'force_install_dir "%s"\n' "$SWDS_DL_RT" > "$SCMD_FILE"
+echo "Setting up downloads for $(getgamename "$GAME") (AppID $GAME)"
 for w in ${WSENTRY[@]}; do
     cmd="workshop_download_item $GAME $w"
     echo "$w" >> "$SWDS_CONFDIR/last_wsitems"
-    echo "$(getworkshopname $w) ($w)"
-    echo "$cmd" >> /tmp/steam-ws-download.scmd
+    echo "$(getworkshopname "$w") ($w)"
+    printf '%s\n' "$cmd" >> "$SCMD_FILE"
     if [[ $DRY == "true" ]]; then
         :
     else
-        EXTENSION_WSITEM_LOOP $DEBUG $w "$SUSER" "$WSENTRY"
+        run_extension_hook EXTENSION_WSITEM_LOOP "$DEBUG" "$w" "$SUSER" "$WSENTRY"
     fi
 done
-echo "quit" >> /tmp/steam-ws-download.scmd
+printf 'quit\n' >> "$SCMD_FILE"
 debug "login $SUSER [redacted]"
 #echo ${SC_DL_CMDS[@]}
-#cat /tmp/steam-ws-download.scmd
+#cat "$SCMD_FILE"
 if [[ $DRY == "true" ]]; then
     cat <<EOF
 ==== Dry Run ====
 SWDS will perform the following actions:
 Download updated extension for $GAME if allowed
 Source the extension for $GAME and run it if allowed
-Run the EXTENSION_WSITEMS_LOOP callback when creating commands
+Run the EXTENSION_WSITEM_LOOP callback when creating commands
 Run the EXTENSION_BEFORE callback
 Run SteamCMD as user $SUSER with the following script:
 ======================================
-$(cat /tmp/steam-ws-download.scmd)
+$(cat "$SCMD_FILE")
 ======================================
 Run the EXTENSION_AFTER callback
 EOF
 else
-    EXTENSION_BEFORE $DEBUG "$SUSER" "$WSENTRY"
+    run_extension_hook EXTENSION_BEFORE "$DEBUG" "$SUSER" "$WSENTRY"
     if [[ $ANON -eq 0 ]]; then
-        steamcmd +login $SUSER $PASS $GCODE +runscript /tmp/steam-ws-download.scmd
+        login_args=("$SUSER")
+        [[ -n "$PASS" ]] && login_args+=("$PASS")
+        [[ -n "$GCODE" ]] && login_args+=("$GCODE")
+        steamcmd +login "${login_args[@]}" +runscript "$SCMD_FILE"
         SEC=$?
     else
         debug "Running SteamCMD as $SUSER"
-        steamcmd +login anonymous +runscript /tmp/steam-ws-download.scmd
+        steamcmd +login anonymous +runscript "$SCMD_FILE"
         SEC=$?
     fi
-    EXTENSION_AFTER $DEBUG "$SUSER" "$WSENTRY"
     debug "SteamCMD status: $SEC"
+    if [[ $SEC -eq 0 ]]; then
+        run_extension_hook EXTENSION_AFTER "$DEBUG" "$SUSER" "$WSENTRY"
+    else
+        echo >&2 "SteamCMD exited with status $SEC; skipping EXTENSION_AFTER and leaving downloaded files intact."
+    fi
+    exit "$SEC"
 fi
