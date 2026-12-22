@@ -1,21 +1,106 @@
- #!/usr/bin/bash
-VERSION=2.5.9
+#!/usr/bin/env bash
+VERSION=2.6.0
 DEBUG=0
+EXTENSION_LOADED=false
+EXTENSION_MODE="none"
+FIRST_PARTY_EXTENSIONS_URL="https://raw.githubusercontent.com/Peppernose145/swds-extensions/main"
 function debug() {
     if [[ $DEBUG == "1" ]]; then
         echo >&2 "DEBUG: $*"
     fi 
 }
+function run_extension_hook() {
+    local hook="$1"
+    shift
+    if [[ "$EXTENSION_MODE" == "script" && "$EXTENSION_LOADED" == "true" ]] && declare -F "$hook" >/dev/null; then
+        "$hook" "$@"
+    fi
+}
 SWDS_CACHEDIR="$HOME/.cache/steam-ws-download"
 SWDS_CONFDIR="$HOME/.local/share/steam-ws-download"
-# Create cache folder if necessary
-if [[ -d "$SWDS_CACHEDIR" ]]; then
-    :
-else
-    mkdir "$SWDS_CACHEDIR"
-    mkdir "$SWDS_CACHEDIR/gamename"
-    mkdir "$SWDS_CACHEDIR/wsitemname"
-fi
+SWDS_CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/steam-ws-download/config"
+SWDS_TRUST_FILE="$SWDS_CONFDIR/trusted_extensions"
+
+# Default settings (overridden by config file and CLI flags)
+CFG_AUTO_UPDATE_EXTENSIONS="true"
+CFG_EXTENSIONS_BASE_URL="$FIRST_PARTY_EXTENSIONS_URL"
+CFG_EXTENSIONS_DIR=""
+CFG_OUTPUT_DIR="$HOME/Downloads/SteamWorkshop"
+CFG_KEEP_STEAM_CACHE="false"
+
+function expand_tilde() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        printf '%s' "$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        printf '%s' "$HOME/${p#~/}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+function load_config() {
+    local cfg_dir line key val
+    cfg_dir=$(dirname "$SWDS_CONFIG_FILE")
+    mkdir -p "$cfg_dir"
+    if [[ ! -f "$SWDS_CONFIG_FILE" ]]; then
+        cat > "$SWDS_CONFIG_FILE" <<EOF
+# Steam Workshop Downloader Script (SWDS) configuration
+# Plain KEY=VALUE format (not executed as a shell script).
+
+# Automatically fetch updated manifests and extensions from the configured repository
+AUTO_UPDATE_EXTENSIONS=true
+
+# Base raw URL for extensions (works with GitHub, GitLab, Gitea, self-hosted, etc.)
+# Must serve manifest.json and/or extensions/game-<AppID>.sh
+EXTENSIONS_BASE_URL=$FIRST_PARTY_EXTENSIONS_URL
+
+# Optional local directory containing manifest.json and/or extensions/game-<AppID>.sh
+# When set, overrides EXTENSIONS_BASE_URL
+EXTENSIONS_DIR=
+
+# Root directory where Workshop downloads and extension outputs are saved
+OUTPUT_DIR=~/Downloads/SteamWorkshop
+
+# Keep SteamCMD's appworkshop_<AppID>.acf metadata after extensions clean up empty dirs
+KEEP_STEAM_CACHE=false
+EOF
+        debug "Created default config file at $SWDS_CONFIG_FILE"
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" != *"="* ]]; then
+            debug "Ignoring malformed config line: $line"
+            continue
+        fi
+        key="${line%%=*}"
+        val="${line#*=}"
+        # Trim leading/trailing whitespace
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        # Strip one pair of matching surrounding quotes
+        if [[ ( "$val" == \"*\" ) || ( "$val" == \'*\' ) ]]; then
+            val="${val:1:${#val}-2}"
+        fi
+        case "$key" in
+            AUTO_UPDATE_EXTENSIONS) CFG_AUTO_UPDATE_EXTENSIONS="$val" ;;
+            EXTENSIONS_BASE_URL) CFG_EXTENSIONS_BASE_URL="${val%/}" ;;
+            EXTENSIONS_DIR) CFG_EXTENSIONS_DIR="$(expand_tilde "$val")" ;;
+            OUTPUT_DIR) CFG_OUTPUT_DIR="$(expand_tilde "$val")" ;;
+            KEEP_STEAM_CACHE) CFG_KEEP_STEAM_CACHE="$val" ;;
+            *) debug "Ignoring unknown config key: $key" ;;
+        esac
+    done < "$SWDS_CONFIG_FILE"
+}
+
+load_config
+
+# Create cache directories if necessary
+mkdir -p "$SWDS_CACHEDIR/gamename" "$SWDS_CACHEDIR/wsitemname"
 # Scan for dependencies
 #  steamcmd
 which >/dev/null steamcmd
@@ -34,44 +119,54 @@ fi
 
 # getgamename - Function that extracts the name of a game from the Steam Store page or from cache given an AppID
 function getgamename() {
-    if [[ -e $SWDS_CACHEDIR/gamename/$1 ]]; then
-        echo -n "$(< $SWDS_CACHEDIR/gamename/$1)"
-        debug "Found cache file: $SWDS_CACHEDIR/gamename/$1"
+    local appid="$1"
+    if [[ ! "$appid" =~ ^[0-9]+$ ]]; then
+        debug "getgamename: Invalid AppID '$appid'"
+        return 2
+    fi
+    if [[ -e "$SWDS_CACHEDIR/gamename/$appid" ]]; then
+        printf '%s' "$(< "$SWDS_CACHEDIR/gamename/$appid")"
+        debug "Found cache file: $SWDS_CACHEDIR/gamename/$appid"
     else
         debug "Fetching store page"
-        local appid=$1
         local pattern='(?<=data-appname="&quot;).*(?=&quot;")'
-        local html=$(curl 2>/dev/null -f "https://store.steampowered.com/app/$appid" | grep -oP "$pattern")
-        local EC=$?
-        if [[ $EC -gt 0 ]]; then
+        local html EC
+        html=$(curl 2>/dev/null -f "https://store.steampowered.com/app/$appid" | grep -oP "$pattern")
+        EC=$?
+        if [[ $EC -ne 0 || -z "$html" ]]; then
             debug "getgamename: AppID input was $appid, and grep exited with code $EC"
-            return 404
+            return 1
         else
-            echo -n "$html" 
-            echo -n "$html" > $SWDS_CACHEDIR/gamename/$appid
+            printf '%s' "$html"
+            printf '%s' "$html" > "$SWDS_CACHEDIR/gamename/$appid"
         fi
     fi
-    return
+    return 0
 }
 
 # getworkshopname - Function that extracts the name of a Workshop item from the Steam Workshop page or from cache given a Workshop ID
 function getworkshopname() {
-    if [[ -e "$SWDS_CACHEDIR/wsitemname/$1" ]]; then
-        echo -n $(< "$SWDS_CACHEDIR/wsitemname/$1")
+    local wsid="$1"
+    if [[ ! "$wsid" =~ ^[0-9]+$ ]]; then
+        debug "getworkshopname: Invalid Workshop ID '$wsid'"
+        return 2
+    fi
+    if [[ -e "$SWDS_CACHEDIR/wsitemname/$wsid" ]]; then
+        printf '%s' "$(< "$SWDS_CACHEDIR/wsitemname/$wsid")"
     else
-        local wsid=$1
         local pattern='(?<=\<div class="workshopItemTitle"\>).*(?=\<\/div\>)'
-        local html=$(curl 2>/dev/null -f "https://steamcommunity.com/sharedfiles/filedetails/?id=$wsid" | grep -oP "$pattern")
-        local EC=$?
-        if [[ $EC -gt 0 ]]; then
+        local html EC
+        html=$(curl 2>/dev/null -f "https://steamcommunity.com/sharedfiles/filedetails/?id=$wsid" | grep -oP "$pattern")
+        EC=$?
+        if [[ $EC -ne 0 || -z "$html" ]]; then
             debug "getworkshopname: Workshop ID input was $wsid, and grep exited with code $EC"
-            return 404
+            return 1
         else
-            echo -n "$html"
-            echo -n "$html" > $SWDS_CACHEDIR/wsitemname/$wsid
+            printf '%s' "$html"
+            printf '%s' "$html" > "$SWDS_CACHEDIR/wsitemname/$wsid"
         fi
     fi
-    return
+    return 0
 }
 
 # Scan command-line arguments
@@ -86,54 +181,92 @@ function prthelp() {
     cat <<EOF
 Steam Workshop Downloader Script v$VERSION
 Usage: steam-ws-download [Options]
-    -h|--help                                          Show this help message and exit.
+    -h|--help                                             Show this help message and exit.
     -a|--anon|--anonymous                                 Login anonymously, equivalent to '--user anon'
     -u|--user <name>                                      Login with this username
     -p|--password <password>                              Use this password when logging in. You must use --user BEFORE --password. Does not work with anonymous user.
     -g|--game <AppID>                                     Use this AppID.
     -w|--workshop-items|--wsitems <Workshop item list>    String list of Workshop IDs from the command-line
-    -f|--file                                             Path to a file containing a list of Workshop IDs
+    -f|--file <file>                                      Path to a file containing a list of Workshop IDs
     -v|--debug                                            Print debug output
     --clear-cache                                         Clear SWDS cache, if any
     -n|--no-extensions                                    Prevents extensions from running
     -o|--no-updates                                       Prevents extensions from being downloaded or updated
+    --extensions-url <base_url>                           Raw base URL for a custom extensions repo (any Git host)
+    --extensions-dir <path>                               Path to a local extensions directory
     -d|--dry-run                                          Shows you what will be done, but doesn't actually do it.
 EOF
 }
 args_count=0
+ANON=0
+SUSER=""
+PASS=""
+CLI_EXT_URL=""
+CLI_EXT_DIR=""
 #echo >&2 "$# Args"
-for a in $@; do
+while [[ $# -gt 0 ]]; do
     args_count=$((args_count+1))
     #echo >&2 "Processing arg: $1"
-    case $1 in
+    case "$1" in
         -d|--dry-run) DRY=true; debug "Dry run enabled";;
         -n|--no-extensions) C_NOEX=true; debug "Extensions disabled" ;;
         -o|--no-updates) C_NOUP=true; debug "Extension updates disabled" ;;
+        --extensions-url)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
+            CLI_EXT_URL="${2%/}"
+            CLI_EXT_DIR=""
+            shift
+            debug "Custom extensions URL selected: $CLI_EXT_URL"
+        ;;
+        --extensions-dir)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
+            CLI_EXT_DIR="$(expand_tilde "$2")"
+            CLI_EXT_URL=""
+            shift
+            debug "Local extensions directory selected: $CLI_EXT_DIR"
+        ;;
         -v|--debug) DEBUG=1; debug "Debug output enabled" ;;
         --clear-cache)
-            rm -rf $SWDS_CACHEDIR && echo "Cleared cache"
+            rm -rf "$SWDS_CACHEDIR" && echo "Cleared cache"
             exit
         ;;
         -h|--help) prthelp; exit ;;
-        -a|--anon|--anonymous) C_USER=true; LOGINENTRY="anonymous"; debug "Anonymous user selected" ;;
+        -a|--anon|--anonymous) C_USER=true; ANON=1; SUSER="anonymous"; PASS=""; debug "Anonymous user selected" ;;
         -u|--user)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_UCMD=true
             C_USER=true
-            LOGINUENTRY="$2"
-            LOGINENTRY="$LOGINUENTRY"
-            [[ $# -gt 0 ]] && shift
-            debug "User selected: $LOGINENTRY"
+            SUSER="$2"
+            if [[ "${SUSER,,}" == "anon" || "${SUSER,,}" == "anonymous" ]]; then
+                ANON=1
+            else
+                ANON=0
+            fi
+            shift
+            debug "User selected: $SUSER"
         ;;
         -p|--password)
             C_UCMD=true
-            if [[ C_USER == "true" ]]; then
-                if [[ $LOGINENTRY =~ "anon" ]]; then
+            if [[ "$C_USER" == "true" ]]; then
+                if [[ "$ANON" -eq 1 ]]; then
                     echo >&2 "Can't use --password with anonymous login"
+                    exit 2
+                elif [[ $# -lt 2 ]]; then
+                    echo >&2 "Missing argument for $1"
                     exit 2
                 else
                     C_PASS=true
-                    LOGINENTRY="$LOGINUENTRY|$2"
-                    [[ $# -gt 0 ]] && shift
+                    PASS="$2"
+                    shift
                 fi
             else
                 echo >&2 "Please enter --user <name> BEFORE --password"
@@ -141,30 +274,43 @@ for a in $@; do
             fi
         ;;
         -g|--game)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_GAME=true
             GIDENTRYRAW="$2"
-            [[ $# -gt 0 ]] && shift
+            shift
             debug "AppID entered: $GIDENTRYRAW" 
         ;;
         -w|--workshop-items|--wsitems)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
             C_WSITEMS=true
             WSENTRYRAW="$2"
-            [[ $# -gt 0 ]] && shift
+            shift
             debug "Workshop items entered: $WSENTRYRAW"
         ;;
-        -f|--file) 
-            C_WSITEMS=true; 
-            if [[ -e "$2" ]]; then 
-                WSENTRYRAW="$(cat "$2")" #" <-- this is because GEdit does not factor quotes in subshells correctly in syntax highlighting
+        -f|--file)
+            if [[ $# -lt 2 ]]; then
+                echo >&2 "Missing argument for $1"
+                exit 2
+            fi
+            C_WSITEMS=true
+            if [[ -f "$2" ]]; then
+                WSENTRYRAW="$(cat -- "$2")" #" <-- this is because GEdit does not factor quotes in subshells correctly in syntax highlighting
             else
                 echo >&2 "$2: No such file, or is a directory"
+                exit 2
             fi
+            shift
         ;;
         -*) echo >&2 "Unknown option: $1"; prthelp; exit 2 ;;
         *) debug "Discarded non-option arg '$1'";;
     esac
-    [[ $# -gt 0 ]] && shift || debug >&2 "No more arguments to shift"
-    [[ $# -eq 0 ]] && break
+    shift
     #echo >&2 "Current option is now $1"
 done
 
@@ -172,7 +318,7 @@ echo "Steam Workshop Downloader Script v$VERSION"
 #DEBUG=1 # now controlled by the --debug option
 
 # Set values
-if [[ $C_USER == "true" ]]; then
+if [[ "$C_USER" == "true" ]]; then
     debug "Using command-line arg for user"
 else
     LOGINENTRY=$(zenity --forms --text="Steam login required to use SteamCMD\nEnter \"anon\" for anonymous login\nLeave password blank to use cached account" --add-entry="Username" --add-password="Password")
@@ -181,26 +327,22 @@ else
         echo "User cancelled"
         exit 1
     fi
+    # Split on the first '|' only so passwords containing '|', spaces, or globs stay intact
+    if [[ "$LOGINENTRY" == *"|"* ]]; then
+        SUSER="${LOGINENTRY%%|*}"
+        PASS="${LOGINENTRY#*|}"
+    else
+        SUSER="$LOGINENTRY"
+        PASS=""
+    fi
 fi
-vrx='anon|anonymous'
-grep -qiP "$vrx" <<EOF
-$LOGINENTRY
-EOF
-MATCH=$?
-if [[ $MATCH -eq 0 ]]; then
+if [[ "${SUSER,,}" == "anon" || "${SUSER,,}" == "anonymous" ]]; then
     ANON=1
     debug "Anonymous"
 else
     ANON=0
     debug "Not anonymous"
 fi
-OLDIFS="$IFS"
-IFS="|"
-# Steam Login
-CRD=( ${LOGINENTRY[@]} )
-IFS=$OLDIFS
-SUSER=${CRD[0]}
-PASS=${CRD[1]}
 # Game ID
 GIDPROMPT="Enter game AppID"
 if [[ -d "$SWDS_CONFDIR" ]]; then
@@ -209,7 +351,7 @@ if [[ -d "$SWDS_CONFDIR" ]]; then
         GIDPROMPT="Enter game AppID (Last: $GAMEID)"
     fi
 else
-    mkdir "$SWDS_CONFDIR"
+    mkdir -p "$SWDS_CONFDIR"
 fi
 while true; do
     if [[ $C_GAME == "true" ]]; then
@@ -236,39 +378,577 @@ while true; do
     fi
 done
 GAME=$GIDENTRY
+SWDS_GAME="$GAME"
+SWDS_OUTPUT_ROOT="$CFG_OUTPUT_DIR"
+SWDS_DL_RT="$SWDS_OUTPUT_ROOT/Appid-$GAME"
+KEEP_STEAM_CACHE="${KEEP_STEAM_CACHE:-$CFG_KEEP_STEAM_CACHE}"
+export SWDS_GAME SWDS_OUTPUT_ROOT SWDS_DL_RT KEEP_STEAM_CACHE
 
-# Scan for any extensions for this AppID
-debug "C_NOUP = $C_NOUP"
-if [[ $DRY == "true" ]]; then
-    debug "Skipped extension things due to dry run"
-else
-    if [[ $C_NOUP == "true" ]]; then
-        debug "Skipped updating extension"
+DECLARATIVE_SPEC=""
+DECLARATIVE_NAME=""
+
+function is_safe_relpath() {
+    local p="$1"
+    [[ -n "$p" ]] || return 1
+    [[ "$p" != /* ]] || return 1
+    [[ "$p" != ".." && "$p" != "../"* && "$p" != *"/.." && "$p" != *"/../"* ]] || return 1
+    return 0
+}
+
+function validate_ext_url() {
+    local url="$1"
+    if [[ "$url" == https://* ]]; then
+        return 0
+    elif [[ "$url" == http://* ]]; then
+        echo >&2 "Warning: Using unencrypted HTTP for extensions URL ($url). HTTPS is strongly recommended."
+        return 0
     else
-        if ! [[ -d "$SWDS_CONFDIR/extensions" ]]; then
-            mkdir "$SWDS_CONFDIR/extensions"
-            debug "Created extensions directory"
+        echo >&2 "Invalid extensions URL scheme: $url (only https:// and http:// are supported)"
+        return 1
+    fi
+}
+
+function download_atomic() {
+    local url="$1"
+    local dest="$2"
+    local expected_sha="${3:-}"
+    local dest_dir tmp_file ec actual_sha
+    dest_dir=$(dirname "$dest")
+    mkdir -p "$dest_dir" || return 1
+    tmp_file=$(mktemp "$dest_dir/.swds-dl.XXXXXX") || return 1
+    curl -fsSL -o "$tmp_file" "$url" 2>/dev/null
+    ec=$?
+    if [[ $ec -ne 0 ]]; then
+        rm -f "$tmp_file"
+        return "$ec"
+    fi
+    if [[ -n "$expected_sha" ]]; then
+        if ! [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo >&2 "Invalid expected SHA-256 digest for $url"
+            rm -f "$tmp_file"
+            return 1
         fi
-        curl 2>/dev/null -fo "$SWDS_CONFDIR/extensions/game-$GAME.sh" "https://raw.githubusercontent.com/Peppernose145/swds-extensions/main/extensions/game-$GAME.sh"
-        EC=$?
-        if [[ $EC -gt 0 ]]; then
-            debug "Could not download extension for $GAME from GitHub"
-        else
-            echo "Downloaded extension for $(getgamename $GAME) ($GAME)"
+        if ! command -v sha256sum >/dev/null 2>&1; then
+            echo >&2 "sha256sum is required to verify extension integrity"
+            rm -f "$tmp_file"
+            return 1
+        fi
+        actual_sha=$(sha256sum -- "$tmp_file" | awk '{print $1}')
+        if [[ "${actual_sha,,}" != "${expected_sha,,}" ]]; then
+            echo >&2 "SHA-256 mismatch for $url (expected $expected_sha, got $actual_sha)"
+            rm -f "$tmp_file"
+            return 1
         fi
     fi
-    if [[ $C_NOEX == "true" ]]; then
-        debug "Skipped sourcing extension"
+    mv -f -- "$tmp_file" "$dest"
+    ec=$?
+    if [[ $ec -ne 0 ]]; then
+        rm -f "$tmp_file"
+        return "$ec"
+    fi
+    return 0
+}
+
+function verify_file_sha256() {
+    local file_path="$1"
+    local expected_sha="$2"
+    local actual_sha
+    [[ -f "$file_path" ]] || return 1
+    [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    actual_sha=$(sha256sum -- "$file_path" | awk '{print $1}')
+    [[ "${actual_sha,,}" == "${expected_sha,,}" ]]
+}
+
+function is_headless_mode() {
+    if [[ "${HEADLESS:-false}" == "true" ]]; then
+        return 0
+    fi
+    if [[ "${C_USER:-false}" == "true" && "${C_GAME:-false}" == "true" && "${C_WSITEMS:-false}" == "true" ]]; then
+        return 0
+    fi
+    if [[ ! -t 0 && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+function check_and_approve_script() {
+    local script_path="$1"
+    local source_label="$2"
+    local actual_sha line stored_sha stored_src
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        echo >&2 "sha256sum is required to verify untrusted extension scripts"
+        return 1
+    fi
+    actual_sha=$(sha256sum -- "$script_path" | awk '{print $1}')
+    if [[ -z "$actual_sha" ]]; then
+        return 1
+    fi
+
+    if [[ -f "$SWDS_TRUST_FILE" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+            stored_sha="${line%%[[:space:]]*}"
+            stored_src="${line#"$stored_sha"}"
+            stored_src="${stored_src#"${stored_src%%[![:space:]]*}"}"
+            if [[ "${stored_sha,,}" == "${actual_sha,,}" && "$stored_src" == "$source_label" ]]; then
+                debug "Extension script matched trusted checksum cache ($source_label)"
+                return 0
+            fi
+        done < "$SWDS_TRUST_FILE"
+    fi
+
+    if is_headless_mode; then
+        echo >&2 "Refusing to run untrusted extension script in headless mode: $source_label (sha256: $actual_sha)"
+        echo >&2 "Run interactively to approve it, or add '$actual_sha  $source_label' to $SWDS_TRUST_FILE. Falling back to default behavior."
+        return 1
+    fi
+
+    local prompt_text="Run untrusted extension script?\n\nSource: $source_label\nSHA-256: $actual_sha\n\nExtension scripts execute arbitrary commands as your user."
+    if zenity --question --title="Untrusted Extension Script" --text="$prompt_text" --ok-label="Trust & Run" --cancel-label="Skip"; then
+        mkdir -p "$SWDS_CONFDIR"
+        printf '%s  %s\n' "$actual_sha" "$source_label" >> "$SWDS_TRUST_FILE"
+        debug "Approved and cached checksum for $source_label"
+        return 0
+    fi
+
+    echo >&2 "User declined untrusted extension script: $source_label; falling back to default behavior."
+    return 1
+}
+
+function sanitize_filename() {
+    local input="$1"
+    local mode="${2:-safe}"
+    if [[ "$mode" == "none" ]]; then
+        printf '%s' "$input"
+        return 0
+    fi
+    local output=""
+    local counter char
+    for (( counter=0; counter < ${#input}; counter++ )); do
+        char="${input:$counter:1}"
+        if [[ $char =~ [a-zA-Z0-9._] ]]; then
+            output="$output$char"
+        elif [[ $char =~ [-] ]]; then
+            output="$output$char"
+        elif [[ $char =~ [()] ]]; then
+            output="$output$char"
+        elif [[ $char =~ []] ]]; then
+            output="$output$char"
+        elif [[ $char =~ [[] ]]; then
+            output="$output$char"
+        elif [[ $char =~ [+] ]]; then
+            output="${output}plus"
+        elif [[ $char =~ [=] ]]; then
+            output="${output}equals"
+        elif [[ $char =~ [\&] ]]; then
+            output="${output}and"
+        elif [[ $char =~ [,?\!] ]]; then
+            output="$output"
+        else
+            output="${output}_"
+        fi
+    done
+    printf '%s' "$output"
+}
+
+function run_declarative_extension() {
+    local wsitems="$1"
+    local dl_dir="$SWDS_DL_RT/steamapps/workshop/content/$GAME"
+    local dest_rel dest_root dest_root_real cleanup_empty op_count had_error=0
+
+    if ! command -v jq >/dev/null 2>&1; then
+        echo >&2 "jq is required to run declarative extensions; leaving downloaded files intact."
+        return 1
+    fi
+
+    dest_rel=$(jq -r '.dest_dir // empty' <<< "$DECLARATIVE_SPEC")
+    if ! is_safe_relpath "$dest_rel"; then
+        echo >&2 "Declarative extension has invalid dest_dir: '$dest_rel'"
+        return 1
+    fi
+    dest_root="$SWDS_OUTPUT_ROOT/$dest_rel"
+    mkdir -p "$dest_root" || {
+        echo >&2 "Could not create destination directory: $dest_root"
+        return 1
+    }
+    dest_root_real=$(realpath -m -- "$dest_root") || return 1
+
+    cleanup_empty=$(jq -r 'if has("cleanup_empty_dirs") then (.cleanup_empty_dirs | tostring) else "true" end' <<< "$DECLARATIVE_SPEC")
+    op_count=$(jq -r '.operations | if type == "array" then length else 0 end' <<< "$DECLARATIVE_SPEC")
+    if [[ "$op_count" -eq 0 ]]; then
+        echo >&2 "Declarative extension has no operations; leaving downloaded files intact."
+        return 1
+    fi
+
+    [[ -n "$DECLARATIVE_NAME" ]] && echo "Running declarative extension: $DECLARATIVE_NAME"
+
+    local i idx action src_rel rename_tpl sanitize_mode on_collision
+    local item_dir item_real src_path src_real matched_any
+    local base_name stem ext title sanitized_title out_name dest_file dest_real
+    local -a op_cmd src_matches
+
+    for i in $wsitems; do
+        if [[ ! "$i" =~ ^[0-9]+$ ]]; then
+            echo >&2 "Skipping invalid Workshop ID: $i"
+            had_error=1
+            continue
+        fi
+        item_dir="$dl_dir/$i"
+        if [[ ! -d "$item_dir" ]]; then
+            echo >&2 "Missing download directory for Workshop ID $i: $item_dir"
+            had_error=1
+            continue
+        fi
+        item_real=$(realpath -- "$item_dir") || { had_error=1; continue; }
+        title=""
+
+        for (( idx=0; idx < op_count; idx++ )); do
+            action=$(jq -r --argjson n "$idx" '.operations[$n].action // "move"' <<< "$DECLARATIVE_SPEC")
+            src_rel=$(jq -r --argjson n "$idx" '.operations[$n].source // empty' <<< "$DECLARATIVE_SPEC")
+            rename_tpl=$(jq -r --argjson n "$idx" '.operations[$n].rename // empty' <<< "$DECLARATIVE_SPEC")
+            sanitize_mode=$(jq -r --argjson n "$idx" '.operations[$n].sanitize // "safe"' <<< "$DECLARATIVE_SPEC")
+            on_collision=$(jq -r --argjson n "$idx" '.operations[$n].on_collision // "suffix"' <<< "$DECLARATIVE_SPEC")
+
+            if [[ "$action" != "move" && "$action" != "copy" ]]; then
+                echo >&2 "Declarative extension operation $idx has invalid action '$action'"
+                had_error=1
+                continue
+            fi
+            if ! is_safe_relpath "$src_rel"; then
+                echo >&2 "Declarative extension operation $idx has invalid source '$src_rel'"
+                had_error=1
+                continue
+            fi
+            if [[ "$sanitize_mode" != "safe" && "$sanitize_mode" != "none" ]]; then
+                echo >&2 "Declarative extension operation $idx has invalid sanitize mode '$sanitize_mode'"
+                had_error=1
+                continue
+            fi
+            if [[ "$on_collision" != "suffix" && "$on_collision" != "skip" && "$on_collision" != "overwrite" ]]; then
+                echo >&2 "Declarative extension operation $idx has invalid on_collision '$on_collision'"
+                had_error=1
+                continue
+            fi
+
+            # Treat literal paths without glob expansion so filenames with spaces stay intact
+            if [[ "$src_rel" == *"*"* || "$src_rel" == *"?"* || "$src_rel" == *"["* ]]; then
+                shopt -s nullglob
+                # shellcheck disable=SC2206
+                src_matches=( "$item_dir"/$src_rel )
+                shopt -u nullglob
+            else
+                src_matches=( "$item_dir/$src_rel" )
+            fi
+            matched_any=0
+
+            for src_path in "${src_matches[@]}"; do
+                [[ -e "$src_path" ]] || continue
+                matched_any=1
+                src_real=$(realpath -e -- "$src_path" 2>/dev/null) || { had_error=1; continue; }
+                if [[ "$src_real" != "$item_real/"* ]]; then
+                    echo >&2 "Blocked path escape in source: $src_path"
+                    had_error=1
+                    continue
+                fi
+                if [[ ! -f "$src_real" ]]; then
+                    echo >&2 "Skipping non-regular file in declarative operation: $src_path"
+                    had_error=1
+                    continue
+                fi
+
+                base_name=$(basename -- "$src_path")
+                if [[ "$base_name" == *.* && "$base_name" != .* ]]; then
+                    stem="${base_name%.*}"
+                    ext=".${base_name##*.}"
+                else
+                    stem="$base_name"
+                    ext=""
+                fi
+
+                if [[ -n "$rename_tpl" ]]; then
+                    if [[ "$rename_tpl" == *"{title}"* && -z "$title" ]]; then
+                        title=$(getworkshopname "$i")
+                        if [[ $? -ne 0 || -z "$title" ]]; then
+                            echo >&2 "Could not determine Workshop title for $i; leaving files in $item_dir"
+                            had_error=1
+                            continue
+                        fi
+                    fi
+                    sanitized_title=$(sanitize_filename "$title" "$sanitize_mode")
+                    out_name="$rename_tpl"
+                    out_name="${out_name//\{id\}/$i}"
+                    out_name="${out_name//\{title\}/$sanitized_title}"
+                    out_name="${out_name//\{filename\}/$base_name}"
+                    out_name="${out_name//\{stem\}/$stem}"
+                    out_name="${out_name//\{ext\}/$ext}"
+                else
+                    out_name="$base_name"
+                fi
+
+                if [[ -z "$out_name" || "$out_name" == /* || "$out_name" == *"/"* || "$out_name" == ".." || "$out_name" == "." ]]; then
+                    echo >&2 "Declarative extension produced invalid output filename '$out_name' for $i"
+                    had_error=1
+                    continue
+                fi
+
+                dest_file="$dest_root/$out_name"
+                dest_real=$(realpath -m -- "$dest_file") || { had_error=1; continue; }
+                if [[ "$dest_real" != "$dest_root_real/"* ]]; then
+                    echo >&2 "Blocked path escape in destination: $dest_file"
+                    had_error=1
+                    continue
+                fi
+
+                if [[ -e "$dest_file" ]]; then
+                    case "$on_collision" in
+                        skip)
+                            debug "Destination exists, skipping: $dest_file"
+                            continue
+                        ;;
+                        suffix)
+                            if [[ "$out_name" == *.* && "$out_name" != .* ]]; then
+                                dest_file="$dest_root/${out_name%.*}_${i}.${out_name##*.}"
+                            else
+                                dest_file="$dest_root/${out_name}_${i}"
+                            fi
+                            debug "Filename collision detected; using $dest_file"
+                        ;;
+                        overwrite)
+                            debug "Overwriting existing destination: $dest_file"
+                        ;;
+                    esac
+                fi
+
+                if [[ "$action" == "move" ]]; then
+                    op_cmd=(mv)
+                    [[ "$DEBUG" == "1" ]] && op_cmd+=("-v")
+                else
+                    op_cmd=(cp -p)
+                    [[ "$DEBUG" == "1" ]] && op_cmd+=("-v")
+                fi
+                if ! "${op_cmd[@]}" -- "$src_path" "$dest_file"; then
+                    echo >&2 "Failed to $action $src_path to $dest_file"
+                    had_error=1
+                fi
+            done
+
+            if [[ $matched_any -eq 0 ]]; then
+                echo >&2 "No files matched '$src_rel' for Workshop ID $i"
+                had_error=1
+            fi
+        done
+
+        if [[ "$cleanup_empty" == "true" ]]; then
+            rmdir "$item_dir" 2>/dev/null || true
+        fi
+    done
+
+    if [[ "$cleanup_empty" == "true" ]]; then
+        if [[ "$KEEP_STEAM_CACHE" != "true" && $had_error -eq 0 ]]; then
+            rm -f "$SWDS_DL_RT/steamapps/workshop/appworkshop_$GAME.acf"
+        fi
+        rmdir "$dl_dir" \
+            "$SWDS_DL_RT/steamapps/workshop/content" \
+            "$SWDS_DL_RT/steamapps/workshop" \
+            "$SWDS_DL_RT/steamapps" \
+            "$SWDS_DL_RT" 2>/dev/null || true
+    fi
+
+    return "$had_error"
+}
+
+function source_script_extension() {
+    local script_path="$1"
+    local source_label="$2"
+    local is_first_party="$3"
+
+    if [[ "$is_first_party" != "true" ]]; then
+        if ! check_and_approve_script "$script_path" "$source_label"; then
+            EXTENSION_MODE="none"
+            EXTENSION_LOADED=false
+            return 1
+        fi
+    fi
+
+    # shellcheck disable=SC1090
+    source "$script_path"
+    local ec=$?
+    if [[ $ec -gt 0 ]]; then
+        echo >&2 "Failed to source extension!! Entering fallback mode!"
+        C_NOEX=true
+        EXTENSION_MODE="none"
+        EXTENSION_LOADED=false
+        return 1
+    fi
+    EXTENSION_MODE="script"
+    EXTENSION_LOADED=true
+    return 0
+}
+
+# Determine extension source (CLI overrides config)
+EXT_SOURCE_MODE="remote"
+EXT_BASE_URL="$CFG_EXTENSIONS_BASE_URL"
+EXT_LOCAL_DIR="$CFG_EXTENSIONS_DIR"
+if [[ -n "$CLI_EXT_DIR" ]]; then
+    EXT_SOURCE_MODE="local"
+    EXT_LOCAL_DIR="$CLI_EXT_DIR"
+elif [[ -n "$CLI_EXT_URL" ]]; then
+    EXT_SOURCE_MODE="remote"
+    EXT_BASE_URL="$CLI_EXT_URL"
+    EXT_LOCAL_DIR=""
+elif [[ -n "$CFG_EXTENSIONS_DIR" ]]; then
+    EXT_SOURCE_MODE="local"
+fi
+
+if [[ "$EXT_SOURCE_MODE" == "remote" ]]; then
+    validate_ext_url "$EXT_BASE_URL" || exit 2
+else
+    if [[ ! -d "$EXT_LOCAL_DIR" ]]; then
+        echo >&2 "Local extensions directory not found: $EXT_LOCAL_DIR"
+        exit 2
+    fi
+fi
+
+IS_FIRST_PARTY="false"
+if [[ "$EXT_SOURCE_MODE" == "remote" && "$EXT_BASE_URL" == "$FIRST_PARTY_EXTENSIONS_URL" ]]; then
+    IS_FIRST_PARTY="true"
+fi
+
+ALLOW_EXT_UPDATE="false"
+if [[ "$CFG_AUTO_UPDATE_EXTENSIONS" == "true" && "${C_NOUP:-false}" != "true" ]]; then
+    ALLOW_EXT_UPDATE="true"
+fi
+
+# Scan for any extensions for this AppID
+debug "EXT_SOURCE_MODE=$EXT_SOURCE_MODE IS_FIRST_PARTY=$IS_FIRST_PARTY ALLOW_EXT_UPDATE=$ALLOW_EXT_UPDATE"
+if [[ "${DRY:-false}" == "true" ]]; then
+    debug "Skipped extension loading due to dry run"
+elif [[ "${C_NOEX:-false}" == "true" ]]; then
+    debug "Skipped extensions due to --no-extensions"
+elif [[ "$EXT_SOURCE_MODE" == "local" ]]; then
+    LOCAL_MANIFEST="$EXT_LOCAL_DIR/manifest.json"
+    if [[ -f "$LOCAL_MANIFEST" ]] && command -v jq >/dev/null 2>&1; then
+        ENTRY_JSON=$(jq -c --arg g "$GAME" '.extensions[$g] // empty' "$LOCAL_MANIFEST" 2>/dev/null)
+        if [[ -n "$ENTRY_JSON" ]]; then
+            ENTRY_TYPE=$(jq -r '.type // empty' <<< "$ENTRY_JSON")
+            if [[ "$ENTRY_TYPE" == "declarative" ]]; then
+                DECLARATIVE_SPEC="$ENTRY_JSON"
+                DECLARATIVE_NAME=$(jq -r '.name // empty' <<< "$ENTRY_JSON")
+                EXTENSION_MODE="declarative"
+                EXTENSION_LOADED=true
+                echo "Loaded local declarative extension for $GAME"
+            elif [[ "$ENTRY_TYPE" == "script" ]]; then
+                SCRIPT_REL=$(jq -r '.script // empty' <<< "$ENTRY_JSON")
+                if [[ "$SCRIPT_REL" =~ ^extensions/[A-Za-z0-9._-]+\.sh$ ]]; then
+                    LOCAL_SCRIPT="$EXT_LOCAL_DIR/$SCRIPT_REL"
+                    LOCAL_ROOT_REAL=$(realpath -- "$EXT_LOCAL_DIR")
+                    LOCAL_SCRIPT_REAL=$(realpath -e -- "$LOCAL_SCRIPT" 2>/dev/null || true)
+                    if [[ -n "$LOCAL_SCRIPT_REAL" && "$LOCAL_SCRIPT_REAL" == "$LOCAL_ROOT_REAL/"* ]]; then
+                        source_script_extension "$LOCAL_SCRIPT_REAL" "local:$LOCAL_SCRIPT_REAL" "false" || true
+                    else
+                        echo >&2 "Local extension script missing or escapes extensions directory: $SCRIPT_REL"
+                    fi
+                else
+                    echo >&2 "Invalid script path in local manifest: $SCRIPT_REL"
+                fi
+            fi
+        fi
     else
-        if [[ -e "$SWDS_CONFDIR/extensions/game-$GAME.sh" ]]; then
-            source "$SWDS_CONFDIR/extensions/game-$GAME.sh"
-            EC=$?
-            if [[ $EC -gt 0 ]]; then
-                echo >&2 "Failed to source extension!! Entering fallback mode!"
-                C_NOEX=true
+        LOCAL_SCRIPT=""
+        if [[ -f "$EXT_LOCAL_DIR/extensions/game-$GAME.sh" ]]; then
+            LOCAL_SCRIPT="$EXT_LOCAL_DIR/extensions/game-$GAME.sh"
+        elif [[ -f "$EXT_LOCAL_DIR/game-$GAME.sh" ]]; then
+            LOCAL_SCRIPT="$EXT_LOCAL_DIR/game-$GAME.sh"
+        fi
+        if [[ -n "$LOCAL_SCRIPT" ]]; then
+            LOCAL_SCRIPT_REAL=$(realpath -e -- "$LOCAL_SCRIPT")
+            source_script_extension "$LOCAL_SCRIPT_REAL" "local:$LOCAL_SCRIPT_REAL" "false" || true
+        else
+            debug "No local extension for $GAME found in $EXT_LOCAL_DIR"
+        fi
+    fi
+else
+    if [[ "$IS_FIRST_PARTY" == "true" ]]; then
+        EXT_CACHE_DIR="$SWDS_CONFDIR/extensions"
+    else
+        SRC_KEY=$(printf '%s' "$EXT_BASE_URL" | sha256sum | cut -c1-16)
+        EXT_CACHE_DIR="$SWDS_CONFDIR/extensions-cache/$SRC_KEY"
+    fi
+    mkdir -p "$EXT_CACHE_DIR"
+    MANIFEST_FILE="$EXT_CACHE_DIR/manifest.json"
+
+    if [[ "$ALLOW_EXT_UPDATE" == "true" ]]; then
+        if download_atomic "$EXT_BASE_URL/manifest.json" "$MANIFEST_FILE"; then
+            debug "Updated extension manifest from $EXT_BASE_URL/manifest.json"
+        else
+            debug "Could not download manifest.json from $EXT_BASE_URL"
+        fi
+    fi
+
+    if [[ -f "$MANIFEST_FILE" ]] && ! command -v jq >/dev/null 2>&1; then
+        echo >&2 "Warning: jq is not installed; skipping manifest/declarative extension parsing."
+    fi
+
+    if [[ -f "$MANIFEST_FILE" ]] && command -v jq >/dev/null 2>&1 && jq -e '.extensions | type == "object"' "$MANIFEST_FILE" >/dev/null 2>&1; then
+        ENTRY_JSON=$(jq -c --arg g "$GAME" '.extensions[$g] // empty' "$MANIFEST_FILE")
+        if [[ -n "$ENTRY_JSON" ]]; then
+            ENTRY_TYPE=$(jq -r '.type // empty' <<< "$ENTRY_JSON")
+            if [[ "$ENTRY_TYPE" == "declarative" ]]; then
+                DECLARATIVE_SPEC="$ENTRY_JSON"
+                DECLARATIVE_NAME=$(jq -r '.name // empty' <<< "$ENTRY_JSON")
+                EXTENSION_MODE="declarative"
+                EXTENSION_LOADED=true
+                echo "Loaded declarative extension for $GAME"
+            elif [[ "$ENTRY_TYPE" == "script" ]]; then
+                SCRIPT_REL=$(jq -r '.script // empty' <<< "$ENTRY_JSON")
+                EXPECTED_SHA=$(jq -r '.sha256 // empty' <<< "$ENTRY_JSON")
+                if [[ ! "$SCRIPT_REL" =~ ^extensions/[A-Za-z0-9._-]+\.sh$ ]]; then
+                    echo >&2 "Invalid script path in manifest for $GAME: $SCRIPT_REL"
+                else
+                    SCRIPT_DEST="$EXT_CACHE_DIR/$(basename -- "$SCRIPT_REL")"
+                    SCRIPT_READY="false"
+                    if [[ "$ALLOW_EXT_UPDATE" == "true" ]]; then
+                        if download_atomic "$EXT_BASE_URL/$SCRIPT_REL" "$SCRIPT_DEST" "$EXPECTED_SHA"; then
+                            echo "Downloaded extension for $(getgamename "$GAME") ($GAME)"
+                            SCRIPT_READY="true"
+                        else
+                            echo >&2 "Failed to download or verify extension for $GAME from $EXT_BASE_URL/$SCRIPT_REL"
+                        fi
+                    elif [[ -f "$SCRIPT_DEST" ]]; then
+                        if [[ -z "$EXPECTED_SHA" ]] || verify_file_sha256 "$SCRIPT_DEST" "$EXPECTED_SHA"; then
+                            SCRIPT_READY="true"
+                        else
+                            echo >&2 "Cached extension failed SHA-256 verification against manifest for $GAME"
+                        fi
+                    fi
+                    if [[ "$SCRIPT_READY" == "true" ]]; then
+                        source_script_extension "$SCRIPT_DEST" "$EXT_BASE_URL/$SCRIPT_REL" "$IS_FIRST_PARTY" || true
+                    fi
+                fi
+            else
+                echo >&2 "Unknown extension type '$ENTRY_TYPE' for $GAME in manifest"
             fi
         else
-            debug "No extension for $GAME was found in $SWDW_CONFDIR/extensions"
+            debug "No extension for $GAME listed in manifest"
+        fi
+    else
+        # Legacy fallback when no manifest.json is available
+        SCRIPT_DEST="$EXT_CACHE_DIR/game-$GAME.sh"
+        if [[ "$ALLOW_EXT_UPDATE" == "true" ]]; then
+            if download_atomic "$EXT_BASE_URL/extensions/game-$GAME.sh" "$SCRIPT_DEST"; then
+                echo "Downloaded extension for $(getgamename "$GAME") ($GAME)"
+            else
+                debug "Could not download extension for $GAME from $EXT_BASE_URL"
+            fi
+        fi
+        if [[ -e "$SCRIPT_DEST" ]]; then
+            source_script_extension "$SCRIPT_DEST" "$EXT_BASE_URL/extensions/game-$GAME.sh" "$IS_FIRST_PARTY" || true
+        else
+            debug "No extension for $GAME was found in $EXT_CACHE_DIR"
         fi
     fi
 fi
@@ -315,55 +995,74 @@ EOF
     fi
 done
 
-rm "$SWDS_CONFDIR/last_wsitems"
-if [[ $PASS != "" ]]; then
+rm -f "$SWDS_CONFDIR/last_wsitems"
+if [[ -n "$PASS" ]]; then
     if [[ $C_UCMD == "true" ]]; then
-        read -p "Enter Steam Guard code (If none, leave blank): " GCODE
+        read -r -p "Enter Steam Guard code (If none, leave blank): " GCODE
     else
         GCODE=$(zenity --title "Enter Steam Guard code\nIf none, leave blank" --entry)
     fi
 fi
-echo "force_install_dir $HOME/Downloads/SteamWorkshop/Appid-$GAME" > /tmp/steam-ws-download.scmd
-echo "Setting up downloads for $(getgamename $GAME) (AppID $GAME)"
+SCMD_FILE=$(mktemp "${TMPDIR:-/tmp}/steam-ws-download.XXXXXX.scmd")
+EC=$?
+if [[ $EC -ne 0 || -z "$SCMD_FILE" ]]; then
+    echo >&2 "Failed to create temporary SteamCMD script file"
+    exit 1
+fi
+trap 'rm -f "$SCMD_FILE"' EXIT
+printf 'force_install_dir "%s"\n' "$SWDS_DL_RT" > "$SCMD_FILE"
+echo "Setting up downloads for $(getgamename "$GAME") (AppID $GAME)"
 for w in ${WSENTRY[@]}; do
     cmd="workshop_download_item $GAME $w"
     echo "$w" >> "$SWDS_CONFDIR/last_wsitems"
-    echo "$(getworkshopname $w) ($w)"
-    echo "$cmd" >> /tmp/steam-ws-download.scmd
+    echo "$(getworkshopname "$w") ($w)"
+    printf '%s\n' "$cmd" >> "$SCMD_FILE"
     if [[ $DRY == "true" ]]; then
         :
     else
-        EXTENSION_WSITEM_LOOP $DEBUG $w "$SUSER" "$WSENTRY"
+        run_extension_hook EXTENSION_WSITEM_LOOP "$DEBUG" "$w" "$SUSER" "$WSENTRY"
     fi
 done
-echo "quit" >> /tmp/steam-ws-download.scmd
+printf 'quit\n' >> "$SCMD_FILE"
 debug "login $SUSER [redacted]"
 #echo ${SC_DL_CMDS[@]}
-#cat /tmp/steam-ws-download.scmd
+#cat "$SCMD_FILE"
 if [[ $DRY == "true" ]]; then
     cat <<EOF
 ==== Dry Run ====
 SWDS will perform the following actions:
 Download updated extension for $GAME if allowed
 Source the extension for $GAME and run it if allowed
-Run the EXTENSION_WSITEMS_LOOP callback when creating commands
+Run the EXTENSION_WSITEM_LOOP callback when creating commands
 Run the EXTENSION_BEFORE callback
 Run SteamCMD as user $SUSER with the following script:
 ======================================
-$(cat /tmp/steam-ws-download.scmd)
+$(cat "$SCMD_FILE")
 ======================================
 Run the EXTENSION_AFTER callback
 EOF
 else
-    EXTENSION_BEFORE $DEBUG "$SUSER" "$WSENTRY"
+    run_extension_hook EXTENSION_BEFORE "$DEBUG" "$SUSER" "$WSENTRY"
     if [[ $ANON -eq 0 ]]; then
-        steamcmd +login $SUSER $PASS $GCODE +runscript /tmp/steam-ws-download.scmd
+        login_args=("$SUSER")
+        [[ -n "$PASS" ]] && login_args+=("$PASS")
+        [[ -n "$GCODE" ]] && login_args+=("$GCODE")
+        steamcmd +login "${login_args[@]}" +runscript "$SCMD_FILE"
         SEC=$?
     else
         debug "Running SteamCMD as $SUSER"
-        steamcmd +login anonymous +runscript /tmp/steam-ws-download.scmd
+        steamcmd +login anonymous +runscript "$SCMD_FILE"
         SEC=$?
     fi
-    EXTENSION_AFTER $DEBUG "$SUSER" "$WSENTRY"
     debug "SteamCMD status: $SEC"
+    if [[ $SEC -eq 0 ]]; then
+        if [[ "$EXTENSION_MODE" == "declarative" && "$EXTENSION_LOADED" == "true" ]]; then
+            run_declarative_extension "$WSENTRY"
+        else
+            run_extension_hook EXTENSION_AFTER "$DEBUG" "$SUSER" "$WSENTRY"
+        fi
+    else
+        echo >&2 "SteamCMD exited with status $SEC; skipping post-download extension and leaving downloaded files intact."
+    fi
+    exit "$SEC"
 fi
