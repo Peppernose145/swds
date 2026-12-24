@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION=2.6.1
+VERSION=2.6.0
 DEBUG=0
 EXTENSION_LOADED=false
 EXTENSION_MODE="none"
@@ -972,7 +972,7 @@ while true; do
     WSENTRY=$(echo -n "$WSENTRYRAW" | awk '{$1=$1};1' | tr '\n' ' ')
     if [[ $DEBUG == "1" ]]; then
         debug "==== Workshop Entries ===="
-        for e in "${WSENTRY[@]}"; do
+        for e in ${WSENTRY[@]}; do
             debug "$e"
         done
         debug "=========================="
@@ -1012,7 +1012,7 @@ fi
 trap 'rm -f "$SCMD_FILE"' EXIT
 printf 'force_install_dir "%s"\n' "$SWDS_DL_RT" > "$SCMD_FILE"
 echo "Setting up downloads for $(getgamename "$GAME") (AppID $GAME)"
-for w in "${WSENTRY[@]}"; do
+for w in ${WSENTRY[@]}; do
     cmd="workshop_download_item $GAME $w"
     echo "$w" >> "$SWDS_CONFDIR/last_wsitems"
     echo "$(getworkshopname "$w") ($w)"
